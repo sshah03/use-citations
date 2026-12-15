@@ -404,4 +404,17 @@ _STOP = {
 
 
 def tokenize(text: str) -> list[str]:
-    return [t for t in _TOKEN_RE.findall(normalize(text)) if t not in _STOP and len(t) > 1]
+    """Words for the search index and for queries. A token may hold the dots, dashes
+    and slashes of a number like "1.448-2", but punctuation at its end is the end of
+    a sentence, so "notice." is indexed as "notice". A possessive is indexed as its
+    noun ("party's" as "party"), and "buyer/seller" also as "buyer" and "seller"."""
+    out: list[str] = []
+    for t in _TOKEN_RE.findall(normalize(text)):
+        t = t.rstrip(".-/'")
+        if t.endswith("'s"):
+            t = t[:-2]
+        parts = [p.strip(".-'") for p in t.split("/")] if "/" in t else []
+        for w in [t, *parts]:
+            if w not in _STOP and len(w) > 1:
+                out.append(w)
+    return out

@@ -10,6 +10,8 @@ Phases, in the order they run:
                 without a false alarm. This is the most important group, because
                 it checks that a quote the skill can't find really does stop the
                 answer.
+  search        a word that ends a sentence is found, and every part of a long page
+                is searchable, however it is punctuated.
   integration   the example document sets end to end: ingest, verify,
                 render, and a syntax check of the report's JavaScript.
   scans         per-page detection of image-only pages in PDFs.
@@ -119,6 +121,15 @@ EXPECTED = {
     "endash-wrap":        ("grade", "exact"),
     # a "No." ending the previous sentence shouldn't count as a negation cut off from the quote
     "faq-no":             ("grade", "exact"),
+    # an ellipsis may trim words, not leave out a negation or an exception, and not
+    # join the end of one sentence to the start of another
+    "elision-drops-condition": ("problem", "the ellipsis leaves out \u201cnot\u201d"),
+    "elision-drops-negation":  ("problem", "the ellipsis leaves out \u201cnot\u201d"),
+    "elision-joins-sentences": ("problem", "end of one sentence and the start of another"),
+    # close is not quoted: a reworded quote fails rather than passing with a warning
+    "fuzzy-drift":        ("problem", "not verbatim"),
+    # a quote can't start inside a figure: "500" out of "$1,500"
+    "figure-start":       ("problem", "does not appear in the matched source passage"),
 }
 
 
@@ -197,6 +208,50 @@ def phase_adversarial(tmp: Path) -> None:
     code, _, _ = run("render.py", str(work.with_suffix(".verified.json")),
                      "--corpus", str(corpus), "-o", str(tmp / "adv-report"))
     check(code != 0, "render refuses an answer with failed citations", f"exit={code}")
+
+
+# ------------------------------------------------------------------ search
+
+def phase_search(tmp: Path) -> None:
+    print("\nsearch — can every word on every page be found?")
+    corpus = tmp / "search"
+    code, _, err = run("ingest.py", str(FIX / "corpus"), "--corpus", str(corpus))
+    if not check(code == 0, "fixture corpus ingests", err[-300:]):
+        return
+    # "cumulative" appears only at the end of a sentence ("...all of which are cumulative.")
+    for word in ("cumulative", "Cumulative."):
+        _, out, err = run("search.py", word, "--corpus", str(corpus))
+        check(bool(out and out["hits"]), f"search finds a sentence-final word ({word!r})", err[-200:])
+
+    # an index saved by an older version is rebuilt rather than trusted
+    bm = corpus / "bm25.json"
+    old = json.loads(bm.read_text(encoding="utf-8"))
+    old.pop("version", None)
+    old["postings"] = {}
+    bm.write_text(json.dumps(old), encoding="utf-8")
+    _, out, err = run("search.py", "cumulative", "--corpus", str(corpus))
+    check(bool(out and out["hits"]), "an index from an older version is rebuilt", err[-200:])
+
+    # passages cover the whole page, stay within the window size, and always end
+    sys.path.insert(0, str(CS))
+    from search import PASSAGE_CHARS, split_passages
+    texts = {
+        "no sentence breaks": "x" * 2000,
+        "words, no full stops": "word " * 600,
+        "a long sentence, then an exception": "a " * 750 + ". Except as provided below.",
+        "a long sentence, then a longer one": "b " * 300 + ". " + "c " * 1000,
+        "many short sentences": "Short one. " * 400,
+    }
+    for name, text in texts.items():
+        spans = split_passages(text)
+        covered = set()
+        for s, e in spans:
+            covered.update(range(s, e))
+        missed = [i for i in range(len(text)) if i not in covered and not text[i].isspace()]
+        check(not missed and all(e - s <= PASSAGE_CHARS for s, e in spans),
+              f"passages cover the page: {name}",
+              f"{len(missed)} characters missed from {min(missed) if missed else '-'}; "
+              f"widest window {max(e - s for s, e in spans)}")
 
 
 # ------------------------------------------------------------------ phase 2
@@ -664,6 +719,7 @@ def main() -> int:
         # render.py records every report it makes; keep test runs out of the real list
         os.environ["CITATIONS_REPORTS"] = str(tmp / "reports.json")
         phase_adversarial(tmp)
+        phase_search(tmp)
         phase_integration(tmp)
         phase_scans(tmp)
         phase_numbering(tmp)

@@ -15,6 +15,7 @@ BM25 in plain stdlib. The index rebuilds automatically when the corpus changes.
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
 import math
 import re
@@ -28,6 +29,8 @@ from _common import (corpus_root, die, load_doc, load_index, log,  # noqa: E402
 
 PASSAGE_CHARS = 700
 PASSAGE_OVERLAP = 150
+# Bump when tokenizing or passage splitting changes, so saved indexes are rebuilt.
+INDEX_VERSION = 2
 K1, B = 1.5, 0.75
 
 
@@ -37,25 +40,25 @@ def split_passages(text: str) -> list[tuple[int, int]]:
     answer needs isn't cut in half at the edge of a hit."""
     if len(text) <= PASSAGE_CHARS:
         return [(0, len(text))] if text.strip() else []
-    bounds = [m.end() for m in re.finditer(r"(?<=[.;:!?])\s+|\n{2,}", text)]
-    bounds = [0] + bounds + [len(text)]
-    spans, start, i = [], 0, 0
-    while i < len(bounds) - 1:
-        end = start
-        while i < len(bounds) - 1 and bounds[i + 1] - start <= PASSAGE_CHARS:
-            i += 1
-            end = bounds[i]
-        if end <= start:                      # one sentence longer than a window: hard cut
-            end = min(start + PASSAGE_CHARS, len(text))
-            while i < len(bounds) - 1 and bounds[i] < end:
-                i += 1
+    n = len(text)
+    bounds = sorted({m.end() for m in re.finditer(r"(?<=[.;:!?])\s+|\n{2,}", text)})
+    spans: list[tuple[int, int]] = []
+    start, done = 0, 0          # `done`: everything before it is in a window already
+    while done < n:
+        limit = start + PASSAGE_CHARS
+        if limit >= n:
+            end = n
+        else:
+            # the furthest sentence end that still fits and adds new text
+            k = bisect.bisect_right(bounds, limit) - 1
+            if k >= 0 and bounds[k] > done:
+                end = bounds[k]
+            else:                 # one sentence longer than a window: cut at a space
+                space = text.rfind(" ", max(done, start + PASSAGE_CHARS // 2), limit)
+                end = space + 1 if space > done else limit
         spans.append((start, end))
-        if end >= len(text):
-            break
+        done = end
         start = max(end - PASSAGE_OVERLAP, start + 1)
-        while i > 0 and bounds[i] > start:
-            i -= 1
-        i += 1
     return spans
 
 
@@ -73,7 +76,7 @@ def build_index(root: Path, index: dict) -> dict:
                 lengths.append(len(toks))
                 for term, tf in Counter(toks).items():
                     postings[term].append([pid, tf])
-    bm25 = {"passages": passages, "lengths": lengths, "postings": dict(postings),
+    bm25 = {"version": INDEX_VERSION, "passages": passages, "lengths": lengths, "postings": dict(postings),
             "n": len(passages), "avgdl": (sum(lengths) / len(lengths)) if lengths else 1.0}
     save_json(root / "bm25.json", bm25)
     log(f"indexed {len(passages)} passages across {len(index['docs'])} documents")
@@ -90,7 +93,8 @@ def load_bm25(root: Path, index: dict) -> dict:
         if key not in _BM25_CACHE:
             _BM25_CACHE.clear()
             _BM25_CACHE[key] = json.loads(f.read_text(encoding="utf-8"))
-        return _BM25_CACHE[key]
+        if _BM25_CACHE[key].get("version") == INDEX_VERSION:
+            return _BM25_CACHE[key]
     bm = build_index(root, index)
     _BM25_CACHE.clear()
     return bm
