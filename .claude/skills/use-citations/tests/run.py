@@ -10,11 +10,17 @@ Phases, in the order they run:
                 without a false alarm. This is the most important group, because
                 it checks that a quote the skill can't find really does stop the
                 answer.
+  search        a word that ends a sentence is found, and every part of a long page
+                is searchable, however it is punctuated.
   integration   the example document sets end to end: ingest, verify,
                 render, and a syntax check of the report's JavaScript.
   scans         per-page detection of image-only pages in PDFs.
   numbering     clause numbers stored apart from their clauses are put back in front.
   hybrid        local files and a captured web document in one corpus.
+  extraction    Word files and web pages built in the test: line and page breaks,
+                tracked moves, footnotes, character sets, pages wrapped in a form.
+  fetch         saving web pages from a small local server: local addresses are
+                refused unless allowed, and each capture names its own document.
   registry      two sessions saving the corpus registry at once.
   follow-up     a second question added to an existing report.
   encoding      every text read and write in the code says UTF-8 (for Windows).
@@ -119,6 +125,15 @@ EXPECTED = {
     "endash-wrap":        ("grade", "exact"),
     # a "No." ending the previous sentence shouldn't count as a negation cut off from the quote
     "faq-no":             ("grade", "exact"),
+    # an ellipsis may trim words, not leave out a negation or an exception, and not
+    # join the end of one sentence to the start of another
+    "elision-drops-condition": ("problem", "the ellipsis leaves out \u201cnot\u201d"),
+    "elision-drops-negation":  ("problem", "the ellipsis leaves out \u201cnot\u201d"),
+    "elision-joins-sentences": ("problem", "end of one sentence and the start of another"),
+    # close is not quoted: a reworded quote fails rather than passing with a warning
+    "fuzzy-drift":        ("problem", "not verbatim"),
+    # a quote can't start inside a figure: "500" out of "$1,500"
+    "figure-start":       ("problem", "does not appear in the matched source passage"),
 }
 
 
@@ -199,6 +214,168 @@ def phase_adversarial(tmp: Path) -> None:
     check(code != 0, "render refuses an answer with failed citations", f"exit={code}")
 
 
+# ------------------------------------------------------------------ search
+
+def phase_search(tmp: Path) -> None:
+    print("\nsearch — can every word on every page be found?")
+    corpus = tmp / "search"
+    code, _, err = run("ingest.py", str(FIX / "corpus"), "--corpus", str(corpus))
+    if not check(code == 0, "fixture corpus ingests", err[-300:]):
+        return
+    # "cumulative" appears only at the end of a sentence ("...all of which are cumulative.")
+    for word in ("cumulative", "Cumulative."):
+        _, out, err = run("search.py", word, "--corpus", str(corpus))
+        check(bool(out and out["hits"]), f"search finds a sentence-final word ({word!r})", err[-200:])
+
+    # an index saved by an older version is rebuilt rather than trusted
+    bm = corpus / "bm25.json"
+    old = json.loads(bm.read_text(encoding="utf-8"))
+    old.pop("version", None)
+    old["postings"] = {}
+    bm.write_text(json.dumps(old), encoding="utf-8")
+    _, out, err = run("search.py", "cumulative", "--corpus", str(corpus))
+    check(bool(out and out["hits"]), "an index from an older version is rebuilt", err[-200:])
+
+    # passages cover the whole page, stay within the window size, and always end
+    sys.path.insert(0, str(CS))
+    from search import PASSAGE_CHARS, split_passages
+    texts = {
+        "no sentence breaks": "x" * 2000,
+        "words, no full stops": "word " * 600,
+        "a long sentence, then an exception": "a " * 750 + ". Except as provided below.",
+        "a long sentence, then a longer one": "b " * 300 + ". " + "c " * 1000,
+        "many short sentences": "Short one. " * 400,
+    }
+    for name, text in texts.items():
+        spans = split_passages(text)
+        covered = set()
+        for s, e in spans:
+            covered.update(range(s, e))
+        missed = [i for i in range(len(text)) if i not in covered and not text[i].isspace()]
+        check(not missed and all(e - s <= PASSAGE_CHARS for s, e in spans),
+              f"passages cover the page: {name}",
+              f"{len(missed)} characters missed from {min(missed) if missed else '-'}; "
+              f"widest window {max(e - s for s, e in spans)}")
+
+
+# ------------------------------------------------------------------ fetch
+
+def phase_fetch(tmp: Path) -> None:
+    """fetch.py against a small web server on this computer, so no internet is needed.
+    That server is itself a local address, so it also checks the refusal."""
+    import http.server
+    import threading
+    print("\nfetch — local addresses are refused, and captures are reported by document")
+    site = tmp / "site"
+    site.mkdir()
+    for name, body in (("one", "First page. Notice is due within ten days."),
+                       ("two", "Second page. Payment is due within thirty days.")):
+        (site / f"{name}.html").write_text(
+            f"<html><head><title>Page {name}</title></head><body><p>{body * 12}</p></body></html>",
+            encoding="utf-8")
+
+    class Quiet(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *a, **k):
+            super().__init__(*a, directory=str(site), **k)
+
+        def log_message(self, *a):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Quiet)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    corpus = tmp / "fetched"
+    try:
+        _, out, err = run("fetch.py", f"{base}/one.html", "--corpus", str(corpus))
+        check(bool(out and out["failed"] and not out["captured"]
+                   and "local network" in out["failed"][0]["error"]),
+              "an address on this computer is refused", str(out)[:200] or err[-200:])
+
+        ids = {}
+        for name in ("one", "two", "one"):
+            _, out, err = run("fetch.py", f"{base}/{name}.html", "--corpus", str(corpus), "--allow-private")
+            if not check(bool(out and out["captured"]), f"--allow-private captures {name}.html", err[-200:]):
+                return
+            got = out["captured"][0].get("doc")
+            if name in ids:
+                check(got == ids[name] and [d["id"] for d in out["ingested"]["docs"]] == [got],
+                      "saving a page again reports that page, not the newest one",
+                      f"expected {ids[name]}, got {got}; docs {out['ingested']['docs']}")
+            ids[name] = got
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    sys.path.insert(0, str(CS))
+    import urllib.error
+    from fetch import CheckedRedirects  # noqa: E402
+    for target in ("http://127.0.0.1/admin", "http://169.254.169.254/latest/meta-data", "file:///etc/passwd"):
+        try:
+            CheckedRedirects(False).redirect_request(None, None, 302, "Found", {}, target)
+            refused = False
+        except urllib.error.URLError:
+            refused = True
+        check(refused, f"a redirect to {target.split('/')[2] or 'a local file'} is refused")
+
+
+# ------------------------------------------------------------------ extraction
+
+def phase_extraction(tmp: Path) -> None:
+    """Small Word files and web pages built here, each with one thing the readers
+    used to get wrong."""
+    import zipfile
+    print("\nextraction — Word line breaks, page breaks and notes; web page character sets")
+    sys.path.insert(0, str(CS))
+    from ingest import read_docx, read_html  # noqa: E402
+
+    W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+    run_ = lambda t: f'<w:r><w:t xml:space="preserve">{t}</w:t></w:r>'
+    body = (
+        f'<w:p>{run_("Section 4")}<w:r><w:br/></w:r>{run_("Termination")}</w:p>'
+        f'<w:p>{run_("The fee is ")}<w:moveFrom>{run_("old moved text ")}</w:moveFrom>'
+        f'{run_("payable monthly.")}</w:p>'
+        f'<w:p>{run_("Before the break.")}<w:r><w:br w:type="page"/></w:r>{run_("After the break.")}</w:p>'
+        f'<w:p>{run_("See the note.")}<w:r><w:footnoteReference w:id="1"/></w:r></w:p>')
+    notes = (f'<w:footnotes {W}><w:footnote w:type="separator" w:id="-1"><w:p>{run_("---")}</w:p></w:footnote>'
+             f'<w:footnote w:id="1"><w:p>{run_("Fees exclude tax.")}</w:p></w:footnote></w:footnotes>')
+    docx = tmp / "breaks.docx"
+    with zipfile.ZipFile(docx, "w") as z:
+        z.writestr("word/document.xml", f"<w:document {W}><w:body>{body}</w:body></w:document>")
+        z.writestr("word/footnotes.xml", notes)
+    pages = read_docx(docx)
+    text = "\n".join(pages)
+    check("Section 4\nTermination" in text, "a Word line break separates words", repr(text[:80]))
+    check("The fee is payable monthly." in text and "old moved text" not in text,
+          "text a tracked change moved away is left out", repr(text[:200]))
+    check(len(pages) >= 2 and "Before the break." in pages[0] and "After the break." not in pages[0]
+          and pages[1].startswith("After the break."),
+          "a page break inside a paragraph splits the page where it falls", repr(pages[:2]))
+    check("Footnote 1. Fees exclude tax." in text and "---" not in text,
+          "footnotes are read, separators are not", repr(pages[-1][:120]))
+
+    page = "<html><body><p>Under \u00a7 12 the fee is \u00a3500 per caf\u00e9 seat.</p></body></html>"
+    cases = {
+        "an old page that names no character set": (page.encode("cp1252"), None),
+        "a page whose <meta> names its character set":
+            (page.replace("<html>", '<html><head><meta charset="windows-1252"></head>').encode("cp1252"), None),
+        "a page whose server named its character set": (page.encode("latin-1"), "iso-8859-1"),
+        "a UTF-8 page": (page.encode("utf-8"), None),
+    }
+    for name, (raw, declared) in cases.items():
+        f = tmp / "charset.html"
+        f.write_bytes(raw)
+        got = read_html(f, declared)
+        check("\u00a7 12 the fee is \u00a3500 per caf\u00e9 seat" in got, f"characters survive: {name}", repr(got[:80]))
+
+    f = tmp / "aspnet.html"
+    f.write_text('<html><body><form id="aspnetForm"><div><p>Rule 4.2. A party must serve the '
+                 'notice within fourteen days.</p></div><button>Search</button></form></body></html>',
+                 encoding="utf-8")
+    got = read_html(f)
+    check("must serve the notice within fourteen days" in got and "Search" not in got,
+          "a page wrapped in one <form> keeps its text", repr(got[:80]))
+
+
 # ------------------------------------------------------------------ phase 2
 
 CASES = [
@@ -246,6 +423,10 @@ def phase_integration(tmp: Path) -> None:
         if not check(code == 0 and rendered, f"{name}: renders", err[-300:]):
             continue
         check_js(out_dir / "index.html", f"{name}: report JavaScript parses")
+        # without these, a report opened from disk or a plain server shows "—" as "â€""
+        head = (out_dir / "index.html").read_text(encoding="utf-8")[:200]
+        check(head.startswith("<!DOCTYPE html>") and '<meta charset="utf-8">' in head,
+              f"{name}: report says it is UTF-8", head[:80])
 
 
 def check_tesseract_lookup() -> None:
@@ -283,6 +464,31 @@ def phase_scans(tmp: Path) -> None:
           "cover sheet over five scans is still a scan", w[:200])
     check("report-with-two-scans.pdf: 2 of 10 pages have no text layer" in w,
           "two image pages in a typed report are reported, not OCR'd", w[:200])
+
+    # Following ingest's own advice on a file it has already read must do something:
+    # an unchanged file is read again when this run asks for what the saved copy lacks.
+    code, out, err = run("ingest.py", str(FIX / "corpus-mixed"), "--corpus", str(corpus),
+                         "--ocr", "off", "--images")
+    if check(code == 0 and out is not None, "asking for page images re-reads unchanged PDFs",
+             err[-300:]) and check(out["ingested"] == 2, "both PDFs are read again for their images",
+                                   f"ingested={out['ingested']} unchanged={out['unchanged']}"):
+        index = json.loads((corpus / "index.json").read_text(encoding="utf-8"))
+        check(all(d["images"] > 0 for d in index["docs"]), "the page images are made",
+              str([d["images"] for d in index["docs"]]))
+        _, out, _ = run("ingest.py", str(FIX / "corpus-mixed"), "--corpus", str(corpus),
+                        "--ocr", "off", "--images")
+        check(out and out["unchanged"] == 2, "a second identical run skips them",
+              f"{out and (out['ingested'], out['unchanged'])}")
+    sys.path.insert(0, str(CS))
+    from argparse import Namespace
+    from ingest import wants_more  # noqa: E402
+    pdf = {"type": "pdf", "ocr": None, "images": 3, "scanned": False, "source": None}
+    check(wants_more(pdf, None, Namespace(ocr="force", images=False)),
+          "--ocr force re-reads a PDF that was never OCR'd")
+    check(not wants_more({**pdf, "ocr": {"engine": "vision"}}, None, Namespace(ocr="force", images=False)),
+          "--ocr force doesn't redo OCR that's already been done")
+    check(wants_more({**pdf, "scanned": True}, None, Namespace(ocr="auto", images=False)),
+          "a scan that couldn't be read is tried again")
     check_tesseract_lookup()
 
     # With no OCR program installed, a scan is skipped with a warning that says how to
@@ -359,6 +565,19 @@ def phase_hybrid(tmp: Path) -> None:
     check("law.cornell.edu/uscode/text/26/152" in html and "2026-09-20" in html,
           "web provenance (URL and retrieval date) reaches the page")
     check("engagement-letter.md" in html, "the local file reaches the page by filename")
+
+    # the same bytes saved again from the web: the record of when they were saved follows
+    again = tmp / "hybrid-again"
+    shutil.copytree(FIX / "corpus-hybrid", again)
+    run("ingest.py", str(again), "--corpus", str(tmp / "hybrid-again-corpus"))
+    sidecar = again / "irc-152-excerpt.html.source.json"
+    meta = json.loads(sidecar.read_text(encoding="utf-8"))
+    meta["retrieved_at"] = "2027-01-05T09:00:00Z"
+    sidecar.write_text(json.dumps(meta), encoding="utf-8")
+    _, out, err = run("ingest.py", str(again), "--corpus", str(tmp / "hybrid-again-corpus"))
+    web = [d for d in (out or {}).get("docs", []) if d.get("url")]
+    check(bool(web) and web[0]["retrieved"] == "2027-01-05T09:00:00Z",
+          "a page saved again keeps its new retrieval date", str(web)[:200] or err[-200:])
 
     # a regulation page that opens with its section heading gets that as its title,
     # instead of the file name (eCFR pages end the heading with a full stop)
@@ -664,10 +883,13 @@ def main() -> int:
         # render.py records every report it makes; keep test runs out of the real list
         os.environ["CITATIONS_REPORTS"] = str(tmp / "reports.json")
         phase_adversarial(tmp)
+        phase_search(tmp)
         phase_integration(tmp)
         phase_scans(tmp)
         phase_numbering(tmp)
         phase_hybrid(tmp)
+        phase_fetch(tmp)
+        phase_extraction(tmp)
         phase_registry(tmp)
         phase_followup(tmp)
         phase_encoding()

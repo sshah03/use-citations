@@ -1,3 +1,7 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>__TITLE__</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -663,7 +667,7 @@ const nWeb = nDocs - nLocal;
 const kinds = nLocal && nWeb ? ' (' + nLocal + ' of your files, ' + nWeb + ' from the web)' : '';
 if (failed){
   el('alert-slot').innerHTML = '<div class="alert" role="alert"><b>' + failed + ' of ' + cites.length
-    + ' cited passages could not be found in the sources.</b>The statements that rely on them are marked in red. '
+    + ' cited passages don\u2019t match their sources.</b>The statements that rely on them are marked in red. '
     + 'Treat them as unsupported.</div>';
 }
 function checkedLine(cs){
@@ -1042,7 +1046,7 @@ const nClaims = (DATA.blocks || []).filter(b => (b.type || 'claim') === 'claim')
 const uncited = (V.problems || []).filter(p => /no citation/.test(p.problem || '')).length;
 const chk = [];
 chk.push(failed
-  ? ['bad', failed + ' of ' + cites.length + ' cited passages could not be found in their sources.',
+  ? ['bad', failed + ' of ' + cites.length + ' cited passages don\u2019t match their sources.',
      'The statements that rely on them are marked in red in the answer. Treat them as unsupported.']
   : ['ok', 'All ' + cites.length + ' cited passages are in the sources, word for word.',
      'The answer is written in plain words, and each statement links to the passage from the source it’s based on. '
@@ -1060,8 +1064,28 @@ el('chk').innerHTML = chk.map(([k, t, sub]) => '<li><span class="ic ' + k + '">'
 /* The verifier's messages are aimed at the model that has to fix the answer. Reword them
    here for the person reading the report. */
 const whyOf = bi => ((DATA.blocks || [])[bi] || {}).cites ? DATA.blocks[bi].cites.map(c => c.why).filter(Boolean).join(' ') : '';
+/* Why a cited passage failed, for the reader. The verifier's own words are aimed at the
+   model fixing the answer. Returns '' for text that isn't a failure reason. */
+function failedWhy(t){
+  let m;
+  const q = s => '\u201c' + s + '\u201d';
+  const words = s => s.split(/,\s*/).map(q).join(', ');
+  if ((m = /not verbatim \(similarity ([\d.]+)\)/.exec(t))) return 'The cited passage is close to the source but not word for word. The source\u2019s actual words are highlighted.';
+  if ((m = /the ellipsis leaves out \u201c([^\u201d]+)\u201d/.exec(t))) return 'The cited passage uses \u201c\u2026\u201d to leave out the word ' + q(m[1]) + ', which changes what the source says.';
+  if (/end of one sentence and the start of another/.test(t)) return 'The cited passage uses \u201c\u2026\u201d to join two sentences of the source into one the source never wrote.';
+  if (/two passages, not one quotation/.test(t)) return 'The cited passage uses \u201c\u2026\u201d to join two passages that are far apart in the source.';
+  if ((m = /the source reads \u201c([^\u201d]+)\u201d immediately before/.exec(t))) return 'The source has ' + q(m[1]) + ' just before the cited words, and the passage leaves it out, which reverses the meaning.';
+  if ((m = /quote states (.+), which does not appear/.exec(t))) return 'The cited passage gives ' + m[1] + ', which isn\u2019t what the source says there.';
+  if (/figures in a different order/.test(t)) return 'The cited passage has the source\u2019s numbers swapped round.';
+  if ((m = /quote and source differ on (.+) \u2014 the meaning is changed/.exec(t))) return 'The cited passage differs from the source on ' + words(m[1]) + ', which changes the meaning.';
+  if (/quote not found/.test(t)) return 'The cited passage isn\u2019t in the source.';
+  if (/no document matches/.test(t)) return 'This citation points to a document that isn\u2019t in the set.';
+  if (/citation has no quote|empty quote/.test(t)) return 'This citation doesn\u2019t quote any passage.';
+  return '';
+}
 function plain(p){
   const t = String(p.problem || ''); let m;
+  if (p.bad && failedWhy(t)) return failedWhy(t) + ' Treat the statement as unsupported.';
   const bi = (/^block(\d+)$/.exec(String(p.at || '')) || [])[1];
   if ((m = /the summary states the figure (\S+),/.exec(t)))
     return 'The summary gives ' + m[1] + ', and none of the cited passages contain that figure. Check it against the statements below.';
@@ -1081,7 +1105,7 @@ function plain(p){
   if (/no search record/.test(t)) return 'No record was kept of the searches, so there’s no way to see how the sources were found.';
   if (/none marked 'contradict'/.test(t)) return 'None of the searches looked for evidence against the answer.';
   if (/no citation/.test(t)) return 'This statement has no source.';
-  if (p.bad) return 'This cited passage could not be found in the source (' + t + '). Treat the statement as unsupported.';
+  if (p.bad) return 'This cited passage didn\u2019t pass the check (' + t + '). Treat the statement as unsupported.';
   return t;
 }
 const notes = [].concat(
@@ -1253,8 +1277,9 @@ function renderPage(){
     if (c.why) head += '<div class="why"><b>Why</b>' + esc(c.why) + '</div>';
     if (c.status === 'fuzzy') head += '<div class="flag">The answer’s wording drifted from the source '
       + '(similarity ' + Number(c.score).toFixed(2) + '). Highlighted is what the document actually says.</div>';
-    if (c.status === 'UNVERIFIED') head += '<div class="flag bad">This quote could not be located in the '
-      + 'source. Treat the proposition as unsupported.</div>';
+    if (c.status === 'UNVERIFIED') head += '<div class="flag bad">'
+      + esc((failedWhy(String(c.reason || '')) || 'The cited passage isn\u2019t in the source.')
+            + ' Treat the statement as unsupported.') + '</div>';
     if (c.ambiguous) head += '<div class="flag">This passage occurs more than once in the document; '
       + 'the first occurrence is highlighted.</div>';
     if (c.continues) head += '<div class="flag">The quoted sentence continues onto the next page.</div>';

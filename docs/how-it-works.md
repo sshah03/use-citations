@@ -37,12 +37,16 @@ deliberately strict about the kinds of mistakes that change what a document says
 - **A changed number.** The contract says 50% and the quote says 25%.
 - **Two numbers swapped.** "Deliver in 30 days, pay in 60" quoted as "deliver in 60, pay
   in 30".
-- **A number cut short.** "$1" taken from "$1,500".
+- **A number cut short.** "$1" or "500" taken from "$1,500".
 - **The meaning flipped.** "May not" quoted as "may", "less than" as "more than", or a
   quote that starts just after the word "not" so the "not" is lost.
 - **A word found inside another word.** "not" matched inside "notice".
 - **Two passages joined.** Separate sentences stitched together with "..." so they read
   as one.
+- **Something important left out.** A "..." that skips a "not", "unless", "except" or
+  "only": "shall ... be liable" taken from "shall not in any event be liable".
+- **A quote that's close but reworded.** "Licensee shall indemnify Licensor" when the
+  document says it the other way round. Close isn't good enough, so it fails.
 - **A statement with no source.** Any claim without a citation.
 
 It lets through differences that don't change the meaning: line breaks, straight or curly
@@ -50,8 +54,8 @@ quotation marks, letters PDFs sometimes join together (like "fi"), footnote mark
 words or section numbers split across two lines.
 
 Each quote gets a grade: `exact`, `elided` (it uses "..." inside one passage), `spanning`
-(it runs across a page break), `fuzzy` (close but not word for word, so it's flagged), or
-`UNVERIFIED` (not found, so the answer fails). The report won't be built if any quote
+(it runs across a page break), or `UNVERIFIED` (not found, or only close to the source, so
+the answer fails). The report won't be built if any quote
 failed, if any statement has no citation, or if the answer was changed after it was
 checked.
 

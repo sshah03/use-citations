@@ -33,11 +33,61 @@
   },
   {
    "type": "claim",
-   "text": "CASE elided: a quote with an ellipsis must match each fragment in order.",
+   "text": "CASE elided: a quote with an ellipsis must match each fragment in order; leaving out \"for convenience\" changes nothing.",
+   "cites": [
+    {
+     "doc": "notice-provisions",
+     "quote": "Either party may terminate this Agreement ... upon sixty (60) days' prior written notice to the other party."
+    }
+   ]
+  },
+  {
+   "type": "claim",
+   "text": "CASE elision-drops-condition: an ellipsis that leaves out \"attributable to services not performed\" drops the condition on the refund.",
    "cites": [
     {
      "doc": "notice-provisions",
      "quote": "Provider shall refund any prepaid fees ... as of the effective date of termination"
+    }
+   ]
+  },
+  {
+   "type": "claim",
+   "text": "CASE elision-drops-negation: an ellipsis that leaves out \"not be\" turns a floor into a ceiling, though the word before the kept text isn't a negation.",
+   "cites": [
+    {
+     "doc": "notice-provisions",
+     "quote": "The liability cap shall ... less than the fees paid in the prior twelve months"
+    }
+   ]
+  },
+  {
+   "type": "claim",
+   "text": "CASE elision-joins-sentences: an ellipsis can't join the end of one clause to the start of another.",
+   "cites": [
+    {
+     "doc": "notice-provisions",
+     "quote": "Customer shall pay an early termination fee ... Provider shall refund any prepaid fees"
+    }
+   ]
+  },
+  {
+   "type": "claim",
+   "text": "CASE fuzzy-drift: a close but reworded quote (\"end\" for \"terminate\") fails; close is not quoted.",
+   "cites": [
+    {
+     "doc": "notice-provisions",
+     "quote": "Either party may end this Agreement for convenience upon sixty (60) days' prior written notice to the other party."
+    }
+   ]
+  },
+  {
+   "type": "claim",
+   "text": "CASE figure-start: a quote can't start inside a figure: \"500\" out of \"$1,500\".",
+   "cites": [
+    {
+     "doc": "notice-provisions",
+     "quote": "500 to Landlord on the first day of each month"
     }
    ]
   },

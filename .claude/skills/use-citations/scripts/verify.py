@@ -8,7 +8,8 @@ For each cited quote it finds the span in the ingested source text, records
 be located or any claim has no citation.
 
 Grades: exact | elided ("..." inside the quote) | spanning (crosses a page
-break) | fuzzy (>=0.88 similarity, quote drifted) | UNVERIFIED (fail).
+break) | UNVERIFIED (fail). A quote that is only close (>=0.88 similarity) is
+located so the source's real words can be shown, but it fails as "not verbatim".
 
 Exit 0 = clean, 1 = problems found (details on stdout), 2 = bad input.
 """
@@ -63,6 +64,13 @@ POLARITY = frozenset("""not no never none neither nor without unless except excl
 # source's words with the meaning cut off: "less than thirty days" out of "not less
 # than thirty days".
 NEGATORS = frozenset("not no never neither nor without unless except excluding".split())
+# Words an ellipsis may not leave out: dropping one changes what the rest says.
+# "shall ... be liable" out of "shall not in any event be liable" reverses it.
+ELIDED_GATES = NEGATORS | {"only"}
+# Abbreviations whose full stop doesn't end a sentence ("Mr. Smith", "No. 5").
+ABBREVIATIONS = frozenset("""no nos inc ltd llc co corp mr mrs ms dr st sec art arts vs etc
+    jr sr para paras cf ch fig figs vol rev dept govt approx est""".split())
+SENTENCE_END = re.compile(r"[.!?][\"'\u2019\u201d)\]]*\s+[^A-Za-z]*[A-Z]")
 ELISION_MAX_GAP = 600   # about a long paragraph; a wider "..." gap is joining two passages, not trimming one
 ELISION_WARN_GAP = 250
 
@@ -153,7 +161,10 @@ def bounded(text: str, i: int, j: int, page: "Page | None" = None) -> bool:
             return False
     if j < len(text) and text[j - 1].isalnum() and text[j].isalnum():
         return False
-    # a figure cut short: "$1" out of "$1,500" or "2.5" out of "2.50"
+    # a figure cut short at either end: "$1" out of "$1,500" or "2.5" out of "2.50",
+    # and "500" out of "$1,500" or "5 percent" out of "12.5 percent"
+    if i > 1 and text[i].isdigit() and text[i - 1] in ",." and text[i - 2].isdigit():
+        return False
     if (j + 1 < len(text) and text[j - 1].isdigit() and text[j] in ",."
             and text[j + 1].isdigit()):
         return False
@@ -165,6 +176,38 @@ def find_bounded(text: str, frag: str, pos: int = 0, page: "Page | None" = None)
     while i >= 0 and not bounded(text, i, i + len(frag), page):
         i = text.find(frag, i + 1)
     return i
+
+
+def elision_skips(page: Page, fragments: list[str], ns: int) -> str | None:
+    """Why the text an ellipsis leaves out can't be left out, or None if it can.
+
+    Trimming words from inside one sentence is fine. Leaving out a negation or an
+    exception ("not", "unless", "only") changes what the kept words say, and skipping
+    past the end of a sentence joins two sentences into one that the document never
+    wrote."""
+    pos = ns
+    for a, b in zip(fragments, fragments[1:]):
+        gs = find_bounded(page.norm, a, pos, page) + len(a)
+        ge = find_bounded(page.norm, b, gs, page)
+        pos = ge
+        gated = [w for w in re.findall(r"[a-z]+", page.norm[gs:ge]) if w in ELIDED_GATES]
+        if gated:
+            return (f"the ellipsis leaves out \u201c{gated[0]}\u201d \u2014 the skipped words "
+                    f"change what the quote says; quote the passage whole")
+        if ge <= gs:
+            continue
+        # read the original text, one character either side, to see full stops and capitals
+        os_, oe = page.orig_span(gs, ge)
+        os_ = max(0, os_ - 1)
+        skipped = page.text[os_:oe + 1]
+        for m in SENTENCE_END.finditer(skipped):
+            before = re.search(r"(\S*)$", skipped[:m.start()]).group(1).strip("(\"'\u2018\u201c")
+            if (len(before) <= 1 or "." in before or before.lower() in ABBREVIATIONS
+                    or (before.isdigit() and len(before) <= 3)):
+                continue
+            return ("the ellipsis skips the end of one sentence and the start of another "
+                    "\u2014 quote each sentence separately, as its own citation")
+    return None
 
 
 def negated_before(text: str, i: int) -> str | None:
@@ -295,6 +338,11 @@ def locate(pages: list[Page], quote: str) -> dict:
                     return {"status": "UNVERIFIED", "page": page.n,
                             "reason": f"the ellipsis skips {gap} characters \u2014 these fragments "
                                       f"are two passages, not one quotation"}
+                why = elision_skips(page, frags, ns)
+                if why:
+                    s, e = page.orig_span(ns, ne)
+                    return {"status": "UNVERIFIED", "page": page.n, "start": s, "end": e,
+                            "source_text": page.text[s:e], "reason": why}
                 s, e = page.orig_span(ns, ne)
                 return {"status": "elided", "page": page.n, "start": s, "end": e,
                         "score": 1.0, "gap": gap}
@@ -314,6 +362,14 @@ def locate(pages: list[Page], quote: str) -> dict:
     for page in pages:
         hit = find_fuzzy(page, q)
         if hit and (best is None or hit[2] > best[1]["score"]):
+            # the window is the quote's length, so it can stop inside a word ("mont|h");
+            # widen it to whole words so the reader sees, and is told, the full passage
+            ns, ne = hit[0], hit[1]
+            while ns > 0 and page.norm[ns - 1].isalnum() and page.norm[ns].isalnum():
+                ns -= 1
+            while ne < len(page.norm) and page.norm[ne - 1].isalnum() and page.norm[ne].isalnum():
+                ne += 1
+            hit = (ns, ne, hit[2])
             s, e = page.orig_span(hit[0], hit[1])
             best = (page, {"status": "fuzzy", "page": page.n, "start": s, "end": e,
                            "score": round(hit[2], 3)}, hit[0], hit[1])
@@ -447,6 +503,18 @@ def main() -> int:
         cite.update(result)
         used_docs.add(did)
 
+        if result["status"] == "fuzzy":
+            # close is not the same as quoted: a swapped party name or date scores 0.9+.
+            # The match location and the source's real words stay on the citation so the
+            # fix is one copy, and so a report built with --allow-unverified shows them.
+            cite["status"] = "UNVERIFIED"
+            cite["reason"] = (f"quote is not verbatim (similarity {result['score']}) \u2014 "
+                              f"replace it with the source text")
+            problems.append({"at": loc, "doc": did, "claim": claim_text[:110],
+                             "quote": quote[:160], "problem": cite["reason"],
+                             "source_text": result.get("source_text", "")[:300]})
+            continue
+
         if result["status"] == "UNVERIFIED":
             problems.append({"at": loc, "doc": did, "claim": claim_text[:110],
                              "quote": quote[:160], "problem": result.get("reason", "not found")})
@@ -456,11 +524,6 @@ def main() -> int:
             cite["page_corrected_from"] = claimed_page
             warnings.append({"at": loc, "doc": did,
                              "problem": f"cited page {claimed_page}, quote is on page {result['page']}"})
-        if result["status"] == "fuzzy":
-            warnings.append({"at": loc, "doc": did, "quote": quote[:110],
-                             "problem": f"quote is not verbatim (similarity {result['score']}) — "
-                                        f"replace it with the source text",
-                             "source_text": result.get("source_text", "")[:200]})
         if result.get("gap", 0) > ELISION_WARN_GAP:
             warnings.append({"at": loc, "doc": did,
                              "problem": f"the ellipsis skips {result['gap']} characters \u2014 check "

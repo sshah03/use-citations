@@ -214,8 +214,7 @@ table one cell at a time.
 | `exact` | Found verbatim. |
 | `elided` | Every `...` fragment found in order on one page. |
 | `spanning` | The sentence runs across a page break; anchored on the first page. |
-| `fuzzy` | Located at ≥ 0.88 similarity but not verbatim. A warning: replace your wording with the source's. |
-| `UNVERIFIED` | Hard failure. Any of these: the quote is not found; the quote states a figure the matched passage does not; a near-match adds or drops a polarity word (*not, unless, shall, may, only, except…*), since "may not terminate" is 0.97 similar to "may terminate" and is a different claim; an ellipsis skips more than 600 characters, which stitches two passages into one quotation; the quote starts or ends inside a word or number ("$1" out of "$1,500"), begins just after a *not*, or gives the source's figures in a different order. |
+| `UNVERIFIED` | Hard failure. Any of these: the quote is not found; the quote states a figure the matched passage does not; a near-match adds or drops a polarity word (*not, unless, shall, may, only, except…*), since "may not terminate" is 0.97 similar to "may terminate" and is a different claim; the quote is only close to the source (0.88 similarity or more, "not verbatim"), in which case the source's real words come back as `source_text` to copy in; an ellipsis skips more than 600 characters, which stitches two passages into one quotation; an ellipsis leaves out a *not, unless, except, without* or *only*, or skips past the end of a sentence; the quote starts or ends inside a word or number ("$1" out of "$1,500"), begins just after a *not*, or gives the source's figures in a different order. |
 
 The verified file adds a `verification` section: the counts, the grades, a `ledger` listing
 every citation and exactly where it was found, `problems` and `warning_details`. That's the
