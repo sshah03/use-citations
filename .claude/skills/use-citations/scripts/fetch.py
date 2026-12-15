@@ -21,13 +21,20 @@ the live URL next to the archived copy the quote was taken from.
 
 Use the harness's own web search to find documents and this script to capture
 them. Don't cite the search snippet itself.
+
+It won't fetch from this computer or the local network (localhost, 192.168.x.x,
+10.x.x.x and the like), on the first request or after a redirect, unless given
+--allow-private. A web page or document could otherwise name a local address and
+pull something private into a report.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -77,15 +84,63 @@ def html_title(raw: bytes) -> str | None:
     return t[:160] or None
 
 
-def fetch_one(url: str, sources: Path, as_title: str | None) -> dict:
+# VPN and proxy apps with a "fake IP" mode answer every lookup with an address in this
+# test range and route the connection out to the real site, so it isn't the local network.
+FAKE_IP_RANGE = ipaddress.ip_network("198.18.0.0/15")
+
+
+def private_host(url: str) -> str | None:
+    """The reason a URL points at this computer or the local network, or None if it
+    points at the public internet. Every address the name resolves to is checked."""
+    host = urllib.parse.urlparse(url).hostname
+    if not host:
+        return "the URL has no host"
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError:
+        return None             # the request itself will fail and say why
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0].split("%", 1)[0])
+        if ip.version == 6 and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        if ip in FAKE_IP_RANGE:
+            continue
+        if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
+                or ip.is_multicast or ip.is_unspecified):
+            return f"{host} is on this computer or the local network ({ip})"
+    return None
+
+
+class CheckedRedirects(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect only to another http(s) address on the public internet."""
+
+    def __init__(self, allow_private: bool):
+        super().__init__()
+        self.allow_private = allow_private
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlparse(newurl).scheme not in ("http", "https"):
+            raise urllib.error.URLError(f"redirected to {newurl}, which is not an http(s) address")
+        why = None if self.allow_private else private_host(newurl)
+        if why:
+            raise urllib.error.URLError(f"redirected to {newurl}: {why}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch_one(url: str, sources: Path, as_title: str | None, allow_private: bool = False) -> dict:
     req = urllib.request.Request(url, headers={
         "User-Agent": UA,
         "Accept": "text/html,application/xhtml+xml,application/pdf,text/plain;q=0.9,*/*;q=0.8",
         "Accept-Encoding": "identity",
         "Accept-Language": "en-US,en;q=0.9",
     })
+    why = None if allow_private else private_host(url)
+    if why:
+        return {"url": url, "error": f"{why} \u2014 not fetched. Pass --allow-private only if the "
+                                     f"user asked for this address themselves."}
+    opener = urllib.request.build_opener(CheckedRedirects(allow_private))
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+        with opener.open(req, timeout=TIMEOUT) as resp:
             declared = resp.headers.get("Content-Length")
             if declared and declared.isdigit() and int(declared) > MAX_BYTES:
                 return {"url": url, "error": f"{int(declared):,} bytes exceeds the {MAX_BYTES:,}-byte "
@@ -144,6 +199,9 @@ def main() -> int:
                     help="title for the document (only sensible with one URL)")
     ap.add_argument("--images", action="store_true", help="render page images for captured PDFs")
     ap.add_argument("--no-ingest", action="store_true", help="capture only; do not ingest")
+    ap.add_argument("--allow-private", action="store_true",
+                    help="allow addresses on this computer or the local network (an intranet "
+                         "page the user asked for by name)")
     args = ap.parse_args()
 
     root = corpus_root(args.corpus)
@@ -157,7 +215,8 @@ def main() -> int:
             continue
         if i:
             time.sleep(PAUSE)
-        results.append(fetch_one(url, sources, args.as_title if len(args.urls) == 1 else None))
+        results.append(fetch_one(url, sources, args.as_title if len(args.urls) == 1 else None,
+                                 args.allow_private))
 
     captured = [r for r in results if "file" in r]
     failed = [r for r in results if "error" in r]
@@ -172,6 +231,14 @@ def main() -> int:
         if r.returncode != 0:
             die(f"captured the files but ingest failed:\n{r.stdout[-800:]}")
         ingested = json.loads(r.stdout)
+        # report the documents just captured, found by file, not the newest in the index:
+        # a capture of a page already saved is unchanged, so it isn't the newest
+        index = json.loads((root / "index.json").read_text(encoding="utf-8"))
+        by_path = {d["path"]: d["id"] for d in index["docs"]}
+        for c in captured:
+            c["doc"] = by_path.get(str(Path(c["file"]).resolve()))
+        mine = {c["doc"] for c in captured}
+        ingested["docs"] = [d for d in ingested["docs"] if d["id"] in mine]
     else:
         ingested = None
 
@@ -180,12 +247,12 @@ def main() -> int:
         "warnings": [f"{c['url']}: {c['warning']}" for c in captured if c.get("warning")]
                     + (ingested or {}).get("warnings", []),
         "captured": [{k: v for k, v in c.items() if k in
-                      ("url", "final_url", "status", "content_type", "bytes",
+                      ("doc", "url", "final_url", "status", "content_type", "bytes",
                        "sha256", "retrieved_at", "title", "file")} for c in captured],
         "failed": failed,
         "ingested": ingested and {"documents": ingested["documents"],
                                   "new": ingested["ingested"],
-                                  "docs": ingested["docs"][-len(captured):]},
+                                  "docs": ingested["docs"]},
     }, indent=1, ensure_ascii=False))
     return 1 if failed and not captured else 0
 

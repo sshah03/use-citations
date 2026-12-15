@@ -341,7 +341,7 @@ def locate(pages: list[Page], quote: str) -> dict:
                 why = elision_skips(page, frags, ns)
                 if why:
                     s, e = page.orig_span(ns, ne)
-                    return {"status": "UNVERIFIED", "page": page.n,
+                    return {"status": "UNVERIFIED", "page": page.n, "start": s, "end": e,
                             "source_text": page.text[s:e], "reason": why}
                 s, e = page.orig_span(ns, ne)
                 return {"status": "elided", "page": page.n, "start": s, "end": e,
@@ -362,6 +362,14 @@ def locate(pages: list[Page], quote: str) -> dict:
     for page in pages:
         hit = find_fuzzy(page, q)
         if hit and (best is None or hit[2] > best[1]["score"]):
+            # the window is the quote's length, so it can stop inside a word ("mont|h");
+            # widen it to whole words so the reader sees, and is told, the full passage
+            ns, ne = hit[0], hit[1]
+            while ns > 0 and page.norm[ns - 1].isalnum() and page.norm[ns].isalnum():
+                ns -= 1
+            while ne < len(page.norm) and page.norm[ne - 1].isalnum() and page.norm[ne].isalnum():
+                ne += 1
+            hit = (ns, ne, hit[2])
             s, e = page.orig_span(hit[0], hit[1])
             best = (page, {"status": "fuzzy", "page": page.n, "start": s, "end": e,
                            "score": round(hit[2], 3)}, hit[0], hit[1])

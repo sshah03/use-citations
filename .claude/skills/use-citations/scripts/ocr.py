@@ -75,6 +75,11 @@ def pick_engine(requested: str) -> str:
 
 # ---------------------------------------------------------------- engines
 
+class OCRError(RuntimeError):
+    """An OCR program failed on one file. It's raised rather than exiting, so ingesting
+    a folder warns about that file and goes on with the rest."""
+
+
 def ocr_with_ocrmypdf(pdf: Path, dpi: int) -> list[tuple[str, float | None]]:
     """Rebuild the PDF with a text layer, then read it back the normal way."""
     import pymupdf
@@ -84,7 +89,7 @@ def ocr_with_ocrmypdf(pdf: Path, dpi: int) -> list[tuple[str, float | None]]:
         cmd = ["ocrmypdf", "--force-ocr", "--quiet", "--image-dpi", str(dpi), str(pdf), str(out)]
         r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if r.returncode != 0:
-            die(f"ocrmypdf failed: {(r.stderr or r.stdout).strip()[:400]}")
+            raise OCRError(f"ocrmypdf failed: {(r.stderr or r.stdout).strip()[:400]}")
         with pymupdf.open(out) as doc:
             return [(page.get_text("text"), None) for page in doc]
 
@@ -100,7 +105,7 @@ def ocr_with_tesseract(pdf: Path, dpi: int) -> list[tuple[str, float | None]]:
             r = subprocess.run([tesseract_path(), str(png), "stdout", "--psm", "1"],
                                capture_output=True, text=True, encoding="utf-8", errors="replace")
             if r.returncode != 0:
-                die(f"tesseract failed on page {i}: {r.stderr.strip()[:300]}")
+                raise OCRError(f"tesseract failed on page {i}: {r.stderr.strip()[:300]}")
             pages.append((r.stdout, None))
             log(f"ocr page {i}/{doc.page_count}")
     return pages
@@ -132,7 +137,7 @@ def ocr_with_vision(pdf: Path, dpi: int) -> list[tuple[str, float | None]]:
             handler = Vision.VNImageRequestHandler.alloc().initWithCGImage_options_(image, None)
             ok, err = handler.performRequests_error_([req], None)
             if not ok:
-                die(f"Vision failed on page {i}: {err}")
+                raise OCRError(f"Vision failed on page {i}: {err}")
 
             lines = []
             for obs in (req.results() or []):
@@ -190,7 +195,10 @@ def main() -> int:
     pdf = Path(args.pdf).expanduser()
     if not pdf.exists():
         die(f"no such file: {pdf}")
-    result = ocr_pdf(pdf, args.dpi, args.engine)
+    try:
+        result = ocr_pdf(pdf, args.dpi, args.engine)
+    except OCRError as exc:
+        die(str(exc))
     if args.text:
         for i, p in enumerate(result["pages"], 1):
             print(f"\n----- page {i} (confidence {p['confidence']}) -----\n{p['text']}")

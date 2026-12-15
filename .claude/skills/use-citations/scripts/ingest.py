@@ -164,31 +164,71 @@ def render_pdf_images(path: Path, out_dir: Path, dpi: int = 110) -> int:
 
 
 def read_docx(path: Path) -> list[str]:
-    """Read a .docx with the stdlib: unzip, collect w:t runs, break lines on w:p and
-    pages on w:br[@type=page] or lastRenderedPageBreak. It's the most common office
-    format, so it shouldn't need an extra dependency."""
+    """Read a .docx with the stdlib: unzip, collect w:t runs, break lines on w:p, w:br
+    and w:cr, and pages where Word put a page break (w:br[@type=page] or
+    lastRenderedPageBreak), at the point it falls, even mid-paragraph. Text a tracked
+    change moved away (w:moveFrom) is left out, as Word shows the document. Footnotes
+    and endnotes follow the body. It's the most common office format, so it shouldn't
+    need an extra dependency."""
     import xml.etree.ElementTree as ET
 
-    ns_w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
     with zipfile.ZipFile(path) as z:
-        xml = z.read("word/document.xml")
-    root = ET.fromstring(xml)
+        body = ET.fromstring(z.read("word/document.xml"))
+        notes = [ET.fromstring(z.read(n)) for n in ("word/footnotes.xml", "word/endnotes.xml")
+                 if n in z.namelist()]
+
     pages: list[list[str]] = [[]]
-    for para in root.iter(f"{ns_w}p"):
-        buf: list[str] = []
-        hard_break = False
-        for node in para.iter():
-            if node.tag == f"{ns_w}t":
-                buf.append(node.text or "")
-            elif node.tag == f"{ns_w}tab":
+    buf: list[str] = []
+
+    def walk(node) -> None:
+        for child in node:
+            tag = child.tag
+            if tag in (f"{w}moveFrom", f"{w}del"):
+                continue                        # gone from the document as Word shows it
+            if tag == f"{w}p":
+                continue                        # a paragraph inside a text box: read on its own
+            if tag == f"{w}t":
+                buf.append(child.text or "")
+            elif tag == f"{w}tab":
                 buf.append("\t")
-            elif node.tag == f"{ns_w}br" and node.get(f"{ns_w}type") == "page":
-                hard_break = True
-            elif node.tag == f"{ns_w}lastRenderedPageBreak":
-                hard_break = True
+            elif tag in (f"{w}br", f"{w}cr"):
+                if child.get(f"{w}type") == "page":
+                    page_break()
+                else:
+                    buf.append("\n")
+            elif tag == f"{w}lastRenderedPageBreak":
+                page_break()
+            else:
+                walk(child)
+
+    def page_break() -> None:
         pages[-1].append("".join(buf))
-        if hard_break:
-            pages.append([])
+        buf.clear()
+        pages.append([])
+
+    for para in body.iter(f"{w}p"):
+        walk(para)
+        pages[-1].append("".join(buf))
+        buf.clear()
+
+    # notes go on their own page after the body, each with its number
+    lines: list[str] = []
+    for root in notes:
+        for note in root:
+            if note.get(f"{w}type") in ("separator", "continuationSeparator", "continuationNotice"):
+                continue
+            paras = []
+            for para in note.iter(f"{w}p"):
+                walk(para)
+                paras.append("".join(buf))
+                buf.clear()
+            text = "\n".join(p for p in paras if p.strip()).strip()
+            if text:
+                kind = "Endnote" if note.tag == f"{w}endnote" else "Footnote"
+                lines.append(f"{kind} {note.get(f'{w}id')}. {text}")
+    if lines:
+        pages.append(["Notes", ""] + lines)
     return ["\n".join(p).strip() for p in pages if any(s.strip() for s in p)]
 
 
@@ -201,8 +241,10 @@ class _HTMLText(html.parser.HTMLParser):
     <article>, we collect that separately (read_html decides whether to use it).
     """
 
+    # not "form": ASP.NET sites, common for courts and state agencies, wrap the whole
+    # page in a single <form>
     SKIP = {"script", "style", "noscript", "head", "nav", "header", "footer",
-            "aside", "form", "button", "svg", "iframe", "template"}
+            "aside", "button", "svg", "iframe", "template"}
     MAIN = {"main", "article"}
     BLOCK = {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6",
              "section", "article", "blockquote", "pre", "td", "th", "main"}
@@ -241,9 +283,33 @@ class _HTMLText(html.parser.HTMLParser):
             self._sink().append(data)
 
 
-def read_html(path: Path) -> str:
+def html_charset(raw: bytes, declared: str | None) -> str:
+    """The page's character set: a byte-order mark, then what the server said, then the
+    page's own <meta> tag, then UTF-8 if the bytes are valid UTF-8, else Windows-1252
+    (what browsers assume for an old page that doesn't say)."""
+    import codecs
+    for bom, name in ((codecs.BOM_UTF8, "utf-8-sig"), (codecs.BOM_UTF16_LE, "utf-16"),
+                      (codecs.BOM_UTF16_BE, "utf-16")):
+        if raw.startswith(bom):
+            return name
+    m = re.search(rb"""<meta[^>]+charset\s*=\s*["']?\s*([A-Za-z0-9_.:-]+)""", raw[:4096], re.I)
+    for name in (declared, m and m.group(1).decode("ascii")):
+        if name:
+            try:
+                return codecs.lookup(name).name
+            except LookupError:
+                pass
+    try:
+        raw.decode("utf-8")
+        return "utf-8"
+    except UnicodeDecodeError:
+        return "cp1252"
+
+
+def read_html(path: Path, declared: str | None = None) -> str:
+    raw = path.read_bytes()
     p = _HTMLText()
-    p.feed(path.read_text(encoding="utf-8", errors="replace"))
+    p.feed(raw.decode(html_charset(raw, declared), errors="replace"))
     main = re.sub(r"\n{3,}", "\n\n", "".join(p.main_out)).strip()
     whole = re.sub(r"\n{3,}", "\n\n", "".join(p.out) + "".join(p.main_out)).strip()
     # use <main>/<article> only when it holds a real share of the page's text
@@ -394,6 +460,21 @@ def iter_files(paths: list[str]) -> list[Path]:
 
 # ---------------------------------------------------------------------- main
 
+def wants_more(prior: dict, source: dict | None, args) -> bool:
+    """Whether an unchanged file should be read again anyway, because this run asks for
+    something the saved copy doesn't have. Without this, following the advice "re-run
+    with --ocr force" would skip the file as unchanged and do nothing."""
+    if prior.get("type") == "pdf":
+        if args.ocr == "force" and not prior.get("ocr"):
+            return True                     # OCR the pages that had no text layer
+        if args.images and not prior.get("images"):
+            return True                     # page images were asked for and never made
+        if prior.get("scanned") and args.ocr != "off":
+            return True                     # a scan that couldn't be read: an OCR program may be installed now
+    # the same bytes saved again: keep the record of where and when in step with the file
+    return (source or None) != (prior.get("source") or None)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -430,7 +511,7 @@ def main() -> int:
         sidecar = Path(str(f) + ".source.json")
         source = json.loads(sidecar.read_text(encoding="utf-8")) if sidecar.exists() else None
         prior = by_path.get(str(f.resolve()))
-        if prior and prior["sha256"] == digest and not args.force:
+        if prior and prior["sha256"] == digest and not args.force and not wants_more(prior, source, args):
             skipped += 1
             continue
 
@@ -479,7 +560,7 @@ def main() -> int:
                 if len(pages) == 1:
                     pages = paginate(pages[0])
             elif ext in {".html", ".htm"}:
-                pages = paginate(read_html(f))
+                pages = paginate(read_html(f, (source or {}).get("charset")))
             elif ext == ".rtf":
                 pages = paginate(read_rtf(f))
             else:

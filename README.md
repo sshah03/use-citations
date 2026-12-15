@@ -193,7 +193,9 @@ Everything it runs, downloads or sends:
   finds the official source and downloads that page or PDF straight from the site, so it
   can quote a saved copy. The site gets only the request for that page, with nothing about
   your question or your files. The request identifies itself as a desktop web browser,
-  since some government sites turn away other programs.
+  since some government sites turn away other programs. It won't download from your own
+  computer or your local network (an office intranet, a router page) unless you ask for
+  that address yourself, so a link in a document can't pull private material into a report.
 - **Reports you publish** go to claude.ai as a private page that only you can see until you
   share it.
 
